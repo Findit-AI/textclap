@@ -5,7 +5,7 @@
 //! # `unsafe` policy
 //!
 //! The scalar reference is always available, and the rest of the crate is
-//! `unsafe`-free by convention. SIMD backends in [`mod@simd`] use `unsafe`
+//! `unsafe`-free by convention. SIMD backends in `simd` use `unsafe`
 //! exclusively for `core::arch::*` intrinsics, gated behind runtime CPU
 //! feature detection (`is_*_feature_detected!`). The
 //! [`unsafe_op_in_unsafe_fn`] lint requires every intrinsic call inside an

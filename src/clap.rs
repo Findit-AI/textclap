@@ -380,6 +380,61 @@ impl Clap {
     Ok(Self { audio, text })
   }
 
+  /// Load both towers on the **MLX** backend from an exact `model.safetensors`
+  /// file path (Apple Silicon only). The `config.json` and the `tokenizer.json`
+  /// are read from the weight file's parent directory (`weights.parent()`); the
+  /// dual-tower MLX model is loaded **once** and shared (a cheap `Rc` clone)
+  /// between both towers.
+  ///
+  /// This is the explicit-format counterpart to the auto-routing
+  /// [`Self::from_dir`]: use it when you already know the checkpoint is an MLX
+  /// safetensors file and where it lives. There is no ONNX fallback — this
+  /// constructor always builds the MLX backend.
+  #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+  pub fn from_safetensors(weights: &Path) -> Result<Self> {
+    Self::from_mlx_model(crate::mlx::MlxModel::from_safetensors(weights)?, weights)
+  }
+
+  /// Load both towers on the **MLX** backend from an exact `*.npz` file path
+  /// (Apple Silicon only). The `config.json` and the `tokenizer.json` are read
+  /// from the weight file's parent directory (`weights.parent()`); the dual-tower
+  /// MLX model is loaded once and shared between both towers.
+  ///
+  /// Explicit-format MLX constructor (see [`Self::from_safetensors`]); always
+  /// builds the MLX backend, no ONNX fallback.
+  #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "npz"))]
+  pub fn from_npz(weights: &Path) -> Result<Self> {
+    Self::from_mlx_model(crate::mlx::MlxModel::from_npz(weights)?, weights)
+  }
+
+  /// Load both towers on the **MLX** backend from an exact `*.gguf` file path
+  /// (Apple Silicon only). The `config.json` and the `tokenizer.json` are read
+  /// from the weight file's parent directory (`weights.parent()`); the gguf's
+  /// embedded metadata is NOT mapped to a config, so a sibling `config.json` is
+  /// still required. The dual-tower MLX model is loaded once and shared between
+  /// both towers.
+  ///
+  /// Explicit-format MLX constructor (see [`Self::from_safetensors`]); always
+  /// builds the MLX backend, no ONNX fallback.
+  #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "gguf"))]
+  pub fn from_gguf(weights: &Path) -> Result<Self> {
+    Self::from_mlx_model(crate::mlx::MlxModel::from_gguf(weights)?, weights)
+  }
+
+  /// Build a dual-tower `Clap` from a pre-loaded MLX `model` and the `weights`
+  /// file path the explicit-format constructors were handed: prepare the text
+  /// tokenizer from `weights_parent(weights)/tokenizer.json` and share the model
+  /// (a cheap `Rc` clone) between both towers.
+  #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+  fn from_mlx_model(model: crate::mlx::MlxModel, weights: &Path) -> Result<Self> {
+    let tokenizer = crate::mlx::MlxModel::prepare_tokenizer_from_file(
+      &crate::mlx::weights_parent(weights).join("tokenizer.json"),
+    )?;
+    let audio = AudioEncoder::from_mlx_model(model.clone());
+    let text = TextEncoder::from_mlx_model(model, tokenizer);
+    Ok(Self { audio, text })
+  }
+
   /// Load from caller-supplied bytes.
   pub fn from_memory(
     audio_bytes: &[u8],
