@@ -19,9 +19,21 @@
 #![cfg_attr(docsrs, feature(doc_auto_cfg))]
 
 mod audio;
+// Checkpoint-directory layout constants + the Apple-Silicon backend probe the
+// auto-routing `from_dir` constructors share. The MLX probe inside is further
+// target-gated; the ONNX filename constants are always available.
+mod backend_select;
 mod clap;
 mod error;
 mod mel;
+// MLX (`mlxrs`) inference backend — Apple Silicon only. Crate-internal: reached
+// through the platform auto-routing in the `from_dir` constructors on
+// `AudioEncoder` / `TextEncoder` / `Clap` (there is no public MLX entry point and
+// no `mlx` feature — the backend is chosen by platform, see Cargo.toml). `mlxrs`
+// binds the MLX C++ runtime and has no other target, so the backend exists
+// nowhere else.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod mlx;
 mod options;
 mod simd;
 mod text;

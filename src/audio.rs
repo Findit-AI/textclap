@@ -37,7 +37,46 @@ pub(crate) fn validate_shape(tensor: &'static str, actual: &[i64], expected: &[i
 }
 
 /// Audio encoder. See spec §7.3.
+///
+/// Holds either an ONNX Runtime session + mel extractor (the `ort` backend) or —
+/// on Apple Silicon, when [`Self::from_dir`] auto-routes to it — an `mlxrs` MLX
+/// model (the MLX backend), behind one public API. Both return the same 512-dim
+/// L2-normalized [`Embedding`].
+///
+/// # Thread-safety (`Send` / `Sync`) is platform-conditional
+///
+/// - On every target **except** `aarch64-apple-darwin`: `Send + Sync`. Only the
+///   `ort` backend is compiled, and its session + mel extractor + scratch are
+///   `Send + Sync`.
+/// - On `aarch64-apple-darwin`: **`!Send + !Sync`**. The auto-selected MLX
+///   backend variant is compiled in unconditionally and holds an `Rc`-backed MLX
+///   model whose Metal device handles are not thread-safe (hence `Rc`, not
+///   `Arc`). Auto-traits are computed for the whole enum, so *every*
+///   `AudioEncoder` on Apple Silicon is `!Send + !Sync` — including one built
+///   through an ONNX-only constructor, because an enum is `Send`/`Sync` only if
+///   all its variants are. This is a deliberate, documented consequence of the
+///   platform-auto-selected single-threaded MLX runtime, consistent with the
+///   sibling `siglip2-naflex` MLX backend; an Apple consumer that needs
+///   cross-thread parallelism instantiates one encoder per thread.
 pub struct AudioEncoder {
+  backend: AudioBackend,
+}
+
+/// The inference backend behind an [`AudioEncoder`]: the ONNX Runtime path, or
+/// (Apple Silicon, auto-routed) the MLX path.
+///
+/// The `Ort` variant (an `ort::Session` + the mel extractor + scratch) is far
+/// larger than the `Mlx` variant (a single `Rc` handle), so it is boxed to keep
+/// the enum (and every `AudioEncoder`) small.
+enum AudioBackend {
+  Ort(Box<OrtAudioEncoder>),
+  #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+  Mlx(crate::mlx::MlxModel),
+}
+
+/// The ONNX Runtime audio encoder. Owns one `ort::Session` plus the mel
+/// extractor and reusable scratch.
+struct OrtAudioEncoder {
   session: Session,
   mel: MelExtractor,
   /// Scratch for `[N · T_FRAMES · 64]` f32 mel features (time-major layout per Phase A).
@@ -91,6 +130,45 @@ impl AudioEncoder {
     Self::from_loaded_session(session)
   }
 
+  /// Load the audio tower from a **checkpoint directory**, automatically picking
+  /// the best backend for the platform — there is no backend knob.
+  ///
+  /// On Apple Silicon (`aarch64-apple-darwin`) the directory is probed and routes
+  /// to the `mlxrs` **MLX** Metal backend when the audio ONNX graph this
+  /// constructor needs (`audio_model_quantized.onnx`) is absent and an MLX
+  /// checkpoint (`config.json` + `model.safetensors`) is present; otherwise the
+  /// **ONNX** audio graph is loaded via ONNX Runtime. On every other platform
+  /// only the ONNX backend is compiled, so the ONNX graph is loaded
+  /// unconditionally.
+  pub fn from_dir<P: AsRef<Path>>(dir: P, opts: Options) -> Result<Self> {
+    let dir = dir.as_ref();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if crate::backend_select::prefer_mlx(dir, &[crate::backend_select::AUDIO_ONNX]) {
+      return Self::from_mlx_dir(dir);
+    }
+    Self::from_file(dir.join(crate::backend_select::AUDIO_ONNX), opts)
+  }
+
+  /// MLX dispatch target for [`Self::from_dir`]: load from an **MLX checkpoint
+  /// directory** (`config.json` + `model.safetensors`) using the `mlxrs` Metal
+  /// backend. The audio tower runs on the GPU via MLX.
+  #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+  pub(crate) fn from_mlx_dir(dir: &Path) -> Result<Self> {
+    let model = crate::mlx::MlxModel::from_dir(dir)?;
+    Ok(Self {
+      backend: AudioBackend::Mlx(model),
+    })
+  }
+
+  /// Build from a pre-loaded MLX model — used by `Clap::from_dir` so a single
+  /// shared model backs both the audio and text encoders.
+  #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+  pub(crate) fn from_mlx_model(model: crate::mlx::MlxModel) -> Self {
+    Self {
+      backend: AudioBackend::Mlx(model),
+    }
+  }
+
   fn from_loaded_session(session: Session) -> Result<Self> {
     // Schema check — ensures the wrapped session matches the contract recorded by §3.2.
     let inputs: Vec<&str> = session.inputs().iter().map(|i| i.name()).collect();
@@ -112,17 +190,21 @@ impl AudioEncoder {
       });
     }
     Ok(Self {
-      session,
-      mel: MelExtractor::new(),
-      mel_scratch: Vec::new(),
-      proj_scratch: Vec::new(),
+      backend: AudioBackend::Ort(Box::new(OrtAudioEncoder {
+        session,
+        mel: MelExtractor::new(),
+        mel_scratch: Vec::new(),
+        proj_scratch: Vec::new(),
+      })),
     })
   }
 
   /// Embed a single ≤10 s clip. See spec §7.3 / §8.2.
   ///
-  /// Order: empty check → length check → finiteness scan → mel + ONNX → unit-norm guard or
-  /// L2-normalize. `samples.len()` must be in `1..=480_000`.
+  /// Order: empty check → length check → finiteness scan → backend dispatch.
+  /// `samples.len()` must be in `1..=480_000`. The pre-dispatch validation is
+  /// identical for both backends, so the contract is byte-identical regardless
+  /// of which one is selected.
   pub fn embed(&mut self, samples: &[f32]) -> Result<Embedding> {
     if samples.is_empty() {
       return Err(Error::EmptyAudio { clip_index: None });
@@ -140,10 +222,11 @@ impl AudioEncoder {
       });
     }
 
-    let mut out = Vec::with_capacity(1);
-    self.embed_projections_batched(&[samples], &mut out)?;
-    let row = out.pop().expect("helper always pushes for non-empty input");
-    Self::finalize_embedding(row)
+    match &mut self.backend {
+      AudioBackend::Ort(ort) => ort.embed(samples),
+      #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+      AudioBackend::Mlx(mlx) => mlx.embed_audio(samples),
+    }
   }
 
   /// Batch of clips of any lengths in 0 < len ≤ 480 000. See spec §7.3 / §8.2.
@@ -152,7 +235,7 @@ impl AudioEncoder {
       return Ok(Vec::new());
     }
 
-    // Per-clip validation.
+    // Per-clip validation (identical for both backends).
     for (i, clip) in clips.iter().enumerate() {
       if clip.is_empty() {
         return Err(Error::EmptyAudio {
@@ -173,6 +256,65 @@ impl AudioEncoder {
       }
     }
 
+    match &mut self.backend {
+      AudioBackend::Ort(ort) => ort.embed_batch(clips),
+      #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+      AudioBackend::Mlx(mlx) => {
+        // `mlxrs`'s `embed_audio` is single-clip, so loop. Per-clip validation
+        // (empty / too-long / non-finite, each carrying `clip_index`) already ran
+        // above; an inference failure here propagates directly, exactly as the
+        // ONNX path propagates an `embed_projections_batched` error.
+        let mut out = Vec::with_capacity(clips.len());
+        for clip in clips {
+          out.push(mlx.embed_audio(clip)?);
+        }
+        Ok(out)
+      }
+    }
+  }
+
+  /// Arbitrary-length input via textclap's chunking convention. NOT LAION-reference compatible.
+  /// See spec §7.3 / §8.2.
+  ///
+  /// **ORT backend only.** The chunked path aggregates raw (un-normalized) audio
+  /// projections into a centroid, which the MLX backend does not expose (its
+  /// `embed_audio` returns the already-L2-normalized embedding); an MLX-backed
+  /// encoder returns [`Error::MlxUnsupportedChunked`]. Use [`Self::embed`] for the
+  /// single-clip path (both backends support it).
+  pub fn embed_chunked(&mut self, samples: &[f32], opts: &ChunkingOptions) -> Result<Embedding> {
+    match &mut self.backend {
+      AudioBackend::Ort(ort) => ort.embed_chunked(samples, opts),
+      #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+      AudioBackend::Mlx(_) => Err(Error::MlxUnsupportedChunked),
+    }
+  }
+
+  /// Run a dummy forward to amortize first-call cost (ORT operator specialization;
+  /// MLX kernel JIT / weight residency). See spec §11.4.
+  pub fn warmup(&mut self) -> Result<()> {
+    let silence = vec![0.0f32; TARGET_SAMPLES];
+    let _ = self.embed(&silence)?;
+    Ok(())
+  }
+
+  /// SIMD-friendly finiteness scan. Returns `Some(index)` of the first non-finite sample, or `None`.
+  /// Cost ~50 µs over 480 000 samples — dwarfed by inference.
+  fn first_non_finite(samples: &[f32]) -> Option<usize> {
+    crate::simd::first_non_finite(samples)
+  }
+}
+
+impl OrtAudioEncoder {
+  /// Embed a single already-validated ≤10 s clip. See spec §7.3 / §8.2.
+  fn embed(&mut self, samples: &[f32]) -> Result<Embedding> {
+    let mut out = Vec::with_capacity(1);
+    self.embed_projections_batched(&[samples], &mut out)?;
+    let row = out.pop().expect("helper always pushes for non-empty input");
+    Self::finalize_embedding(row)
+  }
+
+  /// Embed an already-validated batch of clips. See spec §7.3 / §8.2.
+  fn embed_batch(&mut self, clips: &[&[f32]]) -> Result<Vec<Embedding>> {
     let mut raw = Vec::with_capacity(clips.len());
     self.embed_projections_batched(clips, &mut raw)?;
     let mut out = Vec::with_capacity(raw.len());
@@ -184,7 +326,7 @@ impl AudioEncoder {
 
   /// Arbitrary-length input via textclap's chunking convention. NOT LAION-reference compatible.
   /// See spec §7.3 / §8.2.
-  pub fn embed_chunked(&mut self, samples: &[f32], opts: &ChunkingOptions) -> Result<Embedding> {
+  fn embed_chunked(&mut self, samples: &[f32], opts: &ChunkingOptions) -> Result<Embedding> {
     if samples.is_empty() {
       return Err(Error::EmptyAudio { clip_index: None });
     }
@@ -200,7 +342,7 @@ impl AudioEncoder {
         batch_size: opts.batch_size(),
       });
     }
-    if let Some(sample_index) = Self::first_non_finite(samples) {
+    if let Some(sample_index) = AudioEncoder::first_non_finite(samples) {
       return Err(Error::NonFiniteAudio {
         clip_index: None,
         sample_index,
@@ -279,15 +421,6 @@ impl AudioEncoder {
     Embedding::from_slice_normalizing(&centroid)
   }
 
-  /// Run a dummy forward to amortize ORT operator specialization. See spec §11.4.
-  pub fn warmup(&mut self) -> Result<()> {
-    let silence = vec![0.0f32; TARGET_SAMPLES];
-    let _ = self.embed(&silence)?;
-    Ok(())
-  }
-}
-
-impl AudioEncoder {
   /// Compute the audio model's raw projection outputs. These are un-normalized 512-dim vectors if
   /// `AUDIO_OUTPUT_IS_UNIT_NORM == false`, or already-unit-norm vectors if true. Callers handle
   /// any subsequent normalization or release-mode unit-norm guard themselves.
@@ -343,12 +476,6 @@ impl AudioEncoder {
     }
     // Tensor views drop here; mel_scratch becomes mutable again.
     Ok(())
-  }
-
-  /// SIMD-friendly finiteness scan. Returns `Some(index)` of the first non-finite sample, or `None`.
-  /// Cost ~50 µs over 480 000 samples — dwarfed by ONNX inference.
-  fn first_non_finite(samples: &[f32]) -> Option<usize> {
-    crate::simd::first_non_finite(samples)
   }
 
   /// Convert a raw projection row into a unit-norm `Embedding`. See spec §8.2 step 5.

@@ -279,6 +279,22 @@ impl LabeledScoreOwned {
 }
 
 /// Top-level CLAP handle wrapping audio + text encoders. See spec §7.2.
+///
+/// # Thread-safety (`Send` / `Sync`) is platform-conditional
+///
+/// `Clap` is exactly as `Send`/`Sync` as the [`AudioEncoder`] + [`TextEncoder`]
+/// it wraps:
+/// - On every target **except** `aarch64-apple-darwin`: `Send + Sync` (ORT-only).
+/// - On `aarch64-apple-darwin`: **`!Send + !Sync`**. The auto-selected MLX
+///   backend the encoders may hold stores `Rc`-backed MLX device handles that are
+///   not thread-safe (hence `Rc`, not `Arc`), so the encoder enums — and thus
+///   `Clap` — are `!Send + !Sync` for *every* instance on Apple Silicon,
+///   including one built entirely through the ONNX path (auto-traits are computed
+///   over the whole enum, and an enum is `Send`/`Sync` only if all variants are).
+///   This is a deliberate, documented consequence of the platform-auto-selected
+///   single-threaded MLX runtime, consistent with the sibling `siglip2-naflex`
+///   MLX backend; an Apple consumer needing parallelism builds one `Clap` per
+///   thread.
 pub struct Clap {
   audio: AudioEncoder,
   text: TextEncoder,
@@ -307,6 +323,60 @@ impl Clap {
   ) -> Result<Self> {
     let audio = AudioEncoder::from_file(audio_onnx, opts)?;
     let text = TextEncoder::from_onnx_file(text_onnx, opts)?;
+    Ok(Self { audio, text })
+  }
+
+  /// Load both towers from a **checkpoint directory**, automatically picking the
+  /// best backend for the platform — there is no backend knob.
+  ///
+  /// On Apple Silicon (`aarch64-apple-darwin`) the directory is probed and routes
+  /// to the `mlxrs` **MLX** Metal backend only when **both** ONNX graphs
+  /// (`audio_model_quantized.onnx` + `text_model_quantized.onnx`) are absent and
+  /// an MLX checkpoint (`config.json` + `model.safetensors` + `tokenizer.json`)
+  /// is present; the MLX model is loaded **once** and shared (a cheap `Rc` clone)
+  /// between both towers. If **either** ONNX graph is present the directory is an
+  /// ONNX checkpoint and **both** towers load via ONNX Runtime (the two graphs +
+  /// the directory's `tokenizer.json`) — `Clap` never mixes backends, so a
+  /// directory with only one ONNX graph alongside MLX markers still loads both
+  /// towers as ONNX rather than routing the missing-graph tower to MLX. On every
+  /// other platform only the ONNX backend is compiled, so the ONNX path is taken
+  /// unconditionally.
+  pub fn from_dir<P: AsRef<Path>>(dir: P, opts: Options) -> Result<Self> {
+    let dir = dir.as_ref();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if crate::backend_select::prefer_mlx(
+      dir,
+      &[
+        crate::backend_select::AUDIO_ONNX,
+        crate::backend_select::TEXT_ONNX,
+      ],
+    ) {
+      // Load the dual-tower MLX model once and share it (cheap `Rc` clone)
+      // between both encoders, so the weights are loaded a single time.
+      let model = crate::mlx::MlxModel::from_dir(dir)?;
+      let tokenizer = crate::mlx::MlxModel::prepare_tokenizer(dir)?;
+      let audio = AudioEncoder::from_mlx_model(model.clone());
+      let text = TextEncoder::from_mlx_model(model, tokenizer);
+      return Ok(Self { audio, text });
+    }
+    // The pure-MLX path was NOT selected, so this directory is an ONNX
+    // checkpoint for `Clap` (either ONNX graph present, or — off Apple Silicon —
+    // MLX is never compiled). Build BOTH towers via their ONNX-explicit
+    // constructors rather than re-entering each tower's auto-routing `from_dir`:
+    // a per-tower probe sees only its own single graph, so an audio-only-ONNX
+    // (or text-only-ONNX) directory carrying MLX markers would otherwise route
+    // the tower whose graph is absent to MLX — a mixed-backend `Clap` comparing
+    // embeddings from two checkpoints (or turning a missing graph into an MLX
+    // parse error). Forcing ONNX for both keeps `Clap` fully ONNX whenever either
+    // graph is present, matching the documented contract. These are the same
+    // ONNX constructors `from_onnx_files` / `TextEncoder::from_dir` use (the text
+    // tower loads the directory's `tokenizer.json`).
+    let audio = AudioEncoder::from_file(dir.join(crate::backend_select::AUDIO_ONNX), opts)?;
+    let text = TextEncoder::from_files(
+      dir.join(crate::backend_select::TEXT_ONNX),
+      dir.join("tokenizer.json"),
+      opts,
+    )?;
     Ok(Self { audio, text })
   }
 
@@ -692,5 +762,87 @@ mod tests {
     // This test only verifies the early-return contract is reachable through types.
     let labels: &[&str] = &[];
     assert!(labels.is_empty());
+  }
+
+  /// On Apple Silicon, a directory that ships only ONE ONNX graph alongside the
+  /// MLX markers (`config.json` + `model.safetensors`) must keep `Clap` fully
+  /// ONNX — the missing-graph tower must NOT route to MLX (that would be a
+  /// mixed-backend `Clap`, and would try to parse the HF safetensors as MLX
+  /// weights). We can't ship valid ONNX/MLX assets in a unit test, so we assert
+  /// the *routing* indirectly: with bogus files, the ONNX path fails at ORT
+  /// session-load (`OnnxLoadFromFile`), never with the MLX backend's
+  /// safetensors-parse error (`Error::Mlx`). An `Error::Mlx` here would prove a
+  /// tower was misrouted to MLX. `from_dir` builds the audio tower first, so the
+  /// surfaced error is the audio tower's ONNX load in both directories below;
+  /// the contract under test is simply "no MLX parse error / no mixed backend".
+  #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+  #[test]
+  fn from_dir_audio_only_onnx_with_mlx_markers_stays_onnx() {
+    use crate::backend_select::{AUDIO_ONNX, MLX_CONFIG, MLX_SAFETENSORS};
+
+    let tmp = std::env::temp_dir().join(format!(
+      "textclap_clap_audioonly_{}_{:?}",
+      std::process::id(),
+      std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    // MLX markers (also the HF source-asset names) + the AUDIO graph, no text graph.
+    std::fs::write(tmp.join(MLX_CONFIG), b"{}").expect("write config.json");
+    std::fs::write(tmp.join(MLX_SAFETENSORS), b"\0").expect("write model.safetensors");
+    std::fs::write(tmp.join(AUDIO_ONNX), b"\0").expect("write audio onnx");
+
+    let err = Clap::from_dir(&tmp, Options::new())
+      .err()
+      .expect("bogus checkpoint must fail to load");
+    assert!(
+      !matches!(err, Error::Mlx(_)),
+      "audio-only-ONNX + MLX-markers dir must route BOTH towers to ONNX, not \
+       misroute the text tower to MLX; got an MLX parse error: {err:?}"
+    );
+    assert!(
+      matches!(err, Error::OnnxLoadFromFile { .. }),
+      "expected an ONNX session-load failure (ONNX route taken), got {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+  }
+
+  /// Mirror of [`from_dir_audio_only_onnx_with_mlx_markers_stays_onnx`] for a
+  /// text-only-ONNX directory: only the TEXT graph plus the MLX markers, no
+  /// audio graph. `Clap` must still route both towers to ONNX (no `Error::Mlx`
+  /// misroute). Because `from_dir` builds the audio tower first and the audio
+  /// graph is absent here, the surfaced error is the audio tower's ONNX load —
+  /// which is exactly the ONNX route the contract requires (the alternative, an
+  /// `Error::Mlx`, would mean the audio tower was misrouted to MLX).
+  #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+  #[test]
+  fn from_dir_text_only_onnx_with_mlx_markers_stays_onnx() {
+    use crate::backend_select::{MLX_CONFIG, MLX_SAFETENSORS, TEXT_ONNX};
+
+    let tmp = std::env::temp_dir().join(format!(
+      "textclap_clap_textonly_{}_{:?}",
+      std::process::id(),
+      std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    // MLX markers (also the HF source-asset names) + the TEXT graph, no audio graph.
+    std::fs::write(tmp.join(MLX_CONFIG), b"{}").expect("write config.json");
+    std::fs::write(tmp.join(MLX_SAFETENSORS), b"\0").expect("write model.safetensors");
+    std::fs::write(tmp.join(TEXT_ONNX), b"\0").expect("write text onnx");
+
+    let err = Clap::from_dir(&tmp, Options::new())
+      .err()
+      .expect("bogus checkpoint must fail to load");
+    assert!(
+      !matches!(err, Error::Mlx(_)),
+      "text-only-ONNX + MLX-markers dir must route BOTH towers to ONNX, not \
+       misroute the audio tower to MLX; got an MLX parse error: {err:?}"
+    );
+    assert!(
+      matches!(err, Error::OnnxLoadFromFile { .. }),
+      "expected an ONNX session-load failure (ONNX route taken), got {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
   }
 }
