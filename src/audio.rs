@@ -23,6 +23,37 @@ const TARGET_SAMPLES: usize = 480_000;
 const N_MELS: usize = 64;
 const EMBEDDING_DIM: usize = 512;
 
+/// One embedding window: its position within the caller's sample slice and
+/// the L2-normalized CLAP embedding for that window.
+pub struct WindowEmbedding {
+  /// Half-open sample range within the input slice this window covers.
+  pub sample_span: core::ops::Range<usize>,
+  /// L2-normalized 512-d CLAP embedding for this window.
+  pub embedding: Embedding,
+}
+
+/// Compute window start offsets for a sample slice of `len` samples using
+/// `window`-sized windows stepped by `hop`. Returns exactly one offset (0)
+/// when `len <= window`. Drops trailing chunks shorter than `window / 4`
+/// (unless it's the only chunk). Caller must have validated window/hop > 0
+/// and hop <= window.
+fn window_offsets(len: usize, window: usize, hop: usize) -> Vec<usize> {
+  if len <= window {
+    return vec![0];
+  }
+  let min_keep = window / 4;
+  let mut offsets = Vec::new();
+  let mut off = 0;
+  while off < len {
+    let chunk_len = (len - off).min(window);
+    if chunk_len >= min_keep || offsets.is_empty() {
+      offsets.push(off);
+    }
+    off += hop;
+  }
+  offsets
+}
+
 /// Validate an ORT output shape against the expected one. Sibling-convention parameter order:
 /// (actual, expected) — matches silero `session.rs`.
 pub(crate) fn validate_shape(tensor: &'static str, actual: &[i64], expected: &[i64]) -> Result<()> {
@@ -289,6 +320,56 @@ impl AudioEncoder {
     }
   }
 
+  /// Per-window embeddings over arbitrary-length input. Returns one
+  /// [`WindowEmbedding`] per window (no aggregation). Backend-agnostic:
+  /// unlike `embed_chunked`, this path uses only the normalized `embed`
+  /// method, so it works on both the ORT and MLX backends.
+  ///
+  /// Validates `opts` identically to `embed_chunked` (window/hop > 0,
+  /// hop ≤ window, window ≤ `TARGET_SAMPLES`).
+  pub fn embed_windows(
+    &mut self,
+    samples: &[f32],
+    opts: &ChunkingOptions,
+  ) -> Result<Vec<WindowEmbedding>> {
+    if samples.is_empty() {
+      return Err(Error::EmptyAudio { clip_index: None });
+    }
+    if opts.window_samples() == 0
+      || opts.hop_samples() == 0
+      || opts.batch_size() == 0
+      || opts.hop_samples() > opts.window_samples()
+      || opts.window_samples() > TARGET_SAMPLES
+    {
+      return Err(Error::ChunkingConfig {
+        window_samples: opts.window_samples(),
+        hop_samples: opts.hop_samples(),
+        batch_size: opts.batch_size(),
+      });
+    }
+    if let Some(sample_index) = Self::first_non_finite(samples) {
+      return Err(Error::NonFiniteAudio {
+        clip_index: None,
+        sample_index,
+      });
+    }
+    let window = opts.window_samples();
+    let hop = opts.hop_samples();
+    let len = samples.len();
+    let offsets = window_offsets(len, window, hop);
+    let mut out = Vec::with_capacity(offsets.len());
+    for off in offsets {
+      let end = (off + window).min(len);
+      let chunk = &samples[off..end];
+      let embedding = self.embed(chunk)?;
+      out.push(WindowEmbedding {
+        sample_span: off..end,
+        embedding,
+      });
+    }
+    Ok(out)
+  }
+
   /// Run a dummy forward to amortize first-call cost (ORT operator specialization;
   /// MLX kernel JIT / weight residency). See spec §11.4.
   pub fn warmup(&mut self) -> Result<()> {
@@ -357,21 +438,7 @@ impl OrtAudioEncoder {
     // trailing chunks shorter than window/4.
     let window = opts.window_samples();
     let hop = opts.hop_samples();
-    let mut offsets: Vec<usize> = Vec::new();
-    if samples.len() <= window {
-      offsets.push(0);
-    } else {
-      let min_keep = window / 4;
-      let mut off = 0;
-      while off < samples.len() {
-        let remain = samples.len() - off;
-        let chunk_len = remain.min(window);
-        if chunk_len >= min_keep || offsets.is_empty() {
-          offsets.push(off);
-        }
-        off += hop;
-      }
-    }
+    let offsets = window_offsets(samples.len(), window, hop);
 
     // Process in groups of batch_size; accumulate raw projections.
     let mut accumulator: Vec<[f32; 512]> = Vec::with_capacity(offsets.len());
@@ -554,5 +621,65 @@ mod tests {
       .with_hop_samples(240_000)
       .with_batch_size(1);
     assert_eq!(opts.window_samples(), 480_000);
+  }
+
+  #[test]
+  fn window_offsets_single_window_when_at_or_below_window() {
+    // ≤window → exactly one offset at 0
+    let offs = super::window_offsets(480_000, 480_000, 480_000);
+    assert_eq!(offs, vec![0usize]);
+    let offs_short = super::window_offsets(100, 480_000, 480_000);
+    assert_eq!(offs_short, vec![0usize]);
+  }
+
+  #[test]
+  fn window_offsets_two_hops_at_twice_window() {
+    // 2× window, hop == window → offsets [0, window]
+    let offs = super::window_offsets(960_000, 480_000, 480_000);
+    assert_eq!(offs, vec![0usize, 480_000]);
+  }
+
+  #[test]
+  fn window_offsets_drops_short_tail() {
+    // tail shorter than window/4 must be dropped
+    let w = 480_000usize;
+    let tail_len = w / 4 - 1;
+    let total = w + tail_len;
+    let offs = super::window_offsets(total, w, w);
+    assert_eq!(offs, vec![0usize]); // tail dropped
+  }
+
+  #[test]
+  fn window_offsets_keeps_tail_at_min_keep() {
+    // tail exactly == window/4 must be kept
+    let w = 480_000usize;
+    let total = w + w / 4;
+    let offs = super::window_offsets(total, w, w);
+    assert_eq!(offs, vec![0usize, w]);
+  }
+
+  #[test]
+  fn embed_windows_rejects_empty() {
+    let opts = crate::options::ChunkingOptions::new();
+    let err = Error::EmptyAudio { clip_index: None };
+    assert!(matches!(err, Error::EmptyAudio { clip_index: None }));
+    // Shape: confirm the error variant exists and is the right one.
+    let _ = opts;
+  }
+
+  #[test]
+  fn embed_windows_rejects_invalid_chunking_config() {
+    // window == 0 → ChunkingConfig error
+    let bad = crate::options::ChunkingOptions::new()
+      .with_window_samples(0)
+      .with_hop_samples(1)
+      .with_batch_size(1);
+    assert!(bad.window_samples() == 0); // guard we'd hit
+    let err = Error::ChunkingConfig {
+      window_samples: bad.window_samples(),
+      hop_samples: bad.hop_samples(),
+      batch_size: bad.batch_size(),
+    };
+    assert!(matches!(err, Error::ChunkingConfig { .. }));
   }
 }

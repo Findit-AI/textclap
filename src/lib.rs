@@ -39,7 +39,7 @@ mod simd;
 mod text;
 
 pub use crate::{
-  audio::AudioEncoder,
+  audio::{AudioEncoder, WindowEmbedding},
   clap::{Clap, Embedding, LabeledScore, LabeledScoreOwned},
   error::{Error, Result},
   options::{ChunkingOptions, GraphOptimizationLevel, Options},
