@@ -47,7 +47,7 @@ serde_with = { version = "3", optional = true }
 # cold target directory. This is the deliberate cost of the "no opt-out,
 # best-backend-by-platform" directive; non-Apple-Silicon hosts never pay it.
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-mlxrs = { path = "../mlxrs/mlxrs", default-features = false, features = ["clap"] }
+mlxrs = { git = "https://github.com/Findit-AI/mlxrs", branch = "main", default-features = false, features = ["clap"] }
 
 [dev-dependencies]
 criterion = "0.8"
