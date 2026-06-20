@@ -33,7 +33,48 @@ const TEXT_MAX_TOKENS: usize = 512;
 const EMBEDDING_DIM: usize = 512;
 
 /// Text encoder. See spec §7.4.
+///
+/// Holds either an ONNX Runtime session + tokenizer (the `ort` backend) or — on
+/// Apple Silicon, when [`Self::from_dir`] auto-routes to it — an `mlxrs` MLX
+/// model + tokenizer (the MLX backend), behind one public API. Both return the
+/// same 512-dim L2-normalized [`Embedding`].
+///
+/// # Thread-safety (`Send` / `Sync`) is platform-conditional
+///
+/// - On every target **except** `aarch64-apple-darwin`: `Send + Sync`. Only the
+///   `ort` backend is compiled, and its session + tokenizer + scratch are
+///   `Send + Sync`.
+/// - On `aarch64-apple-darwin`: **`!Send + !Sync`**. The auto-selected MLX
+///   backend variant is compiled in unconditionally and holds an `Rc`-backed MLX
+///   model whose Metal device handles are not thread-safe (hence `Rc`, not
+///   `Arc`). Auto-traits are computed for the whole enum, so *every*
+///   `TextEncoder` on Apple Silicon is `!Send + !Sync` — including one built
+///   through an ONNX-only constructor, because an enum is `Send`/`Sync` only if
+///   all its variants are. This is a deliberate, documented consequence of the
+///   platform-auto-selected single-threaded MLX runtime, consistent with the
+///   sibling `siglip2-naflex` MLX backend; an Apple consumer that needs
+///   cross-thread parallelism instantiates one encoder per thread.
 pub struct TextEncoder {
+  backend: TextBackend,
+}
+
+/// The inference backend behind a [`TextEncoder`].
+///
+/// Both payloads are boxed so the two variants stay close in size (a bare
+/// `ort::Session` + tokenizer + scratch on one side, an `Rc` handle + a heavy
+/// `Tokenizer` on the other), keeping the enum (and every `TextEncoder`) small.
+enum TextBackend {
+  Ort(Box<OrtTextEncoder>),
+  #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+  Mlx {
+    model: crate::mlx::MlxModel,
+    /// Boxed: an inline `Tokenizer` (~1 KiB) would dominate the enum size.
+    tokenizer: Box<Tokenizer>,
+  },
+}
+
+/// The ONNX Runtime text encoder. Owns one `ort::Session` and one tokenizer.
+struct OrtTextEncoder {
   session: Session,
   tokenizer: Tokenizer,
   /// Cached at construction. Reserved for future exports that externalize `attention_mask` /
@@ -200,6 +241,59 @@ impl TextEncoder {
     Self::from_pieces(session, tokenizer, pad_id)
   }
 
+  /// Load the text tower from a **checkpoint directory**, automatically picking
+  /// the best backend for the platform — there is no backend knob.
+  ///
+  /// On Apple Silicon (`aarch64-apple-darwin`) the directory is probed and routes
+  /// to the `mlxrs` **MLX** Metal backend when the text ONNX graph this
+  /// constructor needs (`text_model_quantized.onnx`) is absent and an MLX
+  /// checkpoint (`config.json` + `model.safetensors`) is present; otherwise the
+  /// **ONNX** text graph + the directory's `tokenizer.json` are loaded via ONNX
+  /// Runtime. On every other platform only the ONNX backend is compiled, so that
+  /// path is taken unconditionally.
+  pub fn from_dir<P: AsRef<Path>>(dir: P, opts: Options) -> Result<Self> {
+    let dir = dir.as_ref();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if crate::backend_select::prefer_mlx(dir, &[crate::backend_select::TEXT_ONNX]) {
+      return Self::from_mlx_dir(dir);
+    }
+    Self::from_files(
+      dir.join(crate::backend_select::TEXT_ONNX),
+      dir.join("tokenizer.json"),
+      opts,
+    )
+  }
+
+  /// MLX dispatch target for [`Self::from_dir`]: load from an **MLX checkpoint
+  /// directory** (`config.json` + `model.safetensors` + `tokenizer.json`) using
+  /// the `mlxrs` Metal backend. The tokenizer is loaded from `tokenizer.json` in
+  /// the same directory and configured for the MLX text path (truncation at the
+  /// RoBERTa `512`-token cap, padding disabled — see
+  /// [`crate::mlx::MlxModel::prepare_tokenizer`]).
+  #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+  pub(crate) fn from_mlx_dir(dir: &Path) -> Result<Self> {
+    let model = crate::mlx::MlxModel::from_dir(dir)?;
+    let tokenizer = crate::mlx::MlxModel::prepare_tokenizer(dir)?;
+    Ok(Self {
+      backend: TextBackend::Mlx {
+        model,
+        tokenizer: Box::new(tokenizer),
+      },
+    })
+  }
+
+  /// Build from a pre-loaded MLX model and a `Tokenizer` — used by `Clap::from_dir`
+  /// so a single shared model backs both encoders.
+  #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+  pub(crate) fn from_mlx_model(model: crate::mlx::MlxModel, tokenizer: Tokenizer) -> Self {
+    Self {
+      backend: TextBackend::Mlx {
+        model,
+        tokenizer: Box::new(tokenizer),
+      },
+    }
+  }
+
   fn from_pieces(session: Session, tokenizer: Tokenizer, pad_id: i64) -> Result<Self> {
     let inputs: Vec<&str> = session.inputs().iter().map(|i| i.name()).collect();
     if !inputs.contains(&TEXT_INPUT_IDS_NAME) {
@@ -220,10 +314,12 @@ impl TextEncoder {
       });
     }
     Ok(Self {
-      session,
-      tokenizer,
-      pad_id,
-      ids_scratch: Vec::new(),
+      backend: TextBackend::Ort(Box::new(OrtTextEncoder {
+        session,
+        tokenizer,
+        pad_id,
+        ids_scratch: Vec::new(),
+      })),
     })
   }
 
@@ -232,6 +328,55 @@ impl TextEncoder {
     if text.is_empty() {
       return Err(Error::EmptyInput { batch_index: None });
     }
+    match &mut self.backend {
+      TextBackend::Ort(ort) => ort.embed(text),
+      #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+      TextBackend::Mlx { model, tokenizer } => model.embed_text(tokenizer, text),
+    }
+  }
+
+  /// Embed a batch of text queries. Each text is encoded **independently** through `embed`,
+  /// producing an embedding equivalent to calling `embed(text)` per text.
+  ///
+  /// Why per-text rather than a single ORT call: the Xenova export inlines attention_mask /
+  /// position_ids derivation, and empirically does not perfectly mask pad tokens. Batched ORT
+  /// runs produce embeddings that depend on batch composition (a label's embedding shifts when
+  /// batched with a longer label). Per-text dispatch trades ~10× ORT calls for batch-invariant
+  /// semantics, which `classify_*` requires for correctness. The MLX backend embeds per-text for
+  /// the same batch-invariant reason. See spec §7.4 / §9.2.
+  pub fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Embedding>> {
+    if texts.is_empty() {
+      return Ok(Vec::new());
+    }
+    // Per-text validation is performed by `embed`. We loop here so the empty-text error
+    // index reflects the batch position, not the single-clip None.
+    let mut out = Vec::with_capacity(texts.len());
+    for (i, text) in texts.iter().enumerate() {
+      if text.is_empty() {
+        return Err(Error::EmptyInput {
+          batch_index: Some(i),
+        });
+      }
+      out.push(self.embed(text)?);
+    }
+    Ok(out)
+  }
+
+  /// Run a dummy forward to amortize first-call cost (ORT operator specialization;
+  /// MLX kernel JIT / weight residency). See spec §11.4.
+  pub fn warmup(&mut self) -> Result<()> {
+    // 9 repetitions of "the quick brown fox jumps over the lazy dog " (trailing space).
+    // Backfilled from tests/fixtures/golden_params.json (warmup_text_repetitions = 9,
+    // warmup_text_token_count = 84). See spec §3.4 / §11.4.
+    const WARMUP_TEXT: &str = "the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog ";
+    let _ = self.embed(WARMUP_TEXT)?;
+    Ok(())
+  }
+}
+
+impl OrtTextEncoder {
+  /// Embed a single non-empty text query through the ONNX text graph. See spec §7.4 / §9.2.
+  fn embed(&mut self, text: &str) -> Result<Embedding> {
     let encoding = self.tokenizer.encode(text, true).map_err(Error::Tokenize)?;
     let t = encoding.get_ids().len();
 
@@ -258,7 +403,7 @@ impl TextEncoder {
   }
 
   /// Convert a raw projection row into a unit-norm `Embedding`. Branch identical to audio side
-  /// (see `src/audio.rs::finalize_embedding`).
+  /// (see `src/audio.rs::OrtAudioEncoder::finalize_embedding`).
   fn finalize_embedding(row: [f32; 512]) -> Result<Embedding> {
     if TEXT_OUTPUT_IS_UNIT_NORM {
       let norm_sq: f32 = row.iter().map(|x| x * x).sum();
@@ -272,41 +417,5 @@ impl TextEncoder {
     } else {
       Embedding::from_slice_normalizing(&row)
     }
-  }
-
-  /// Embed a batch of text queries. Each text is encoded **independently** through `embed`,
-  /// producing an embedding equivalent to calling `embed(text)` per text.
-  ///
-  /// Why per-text rather than a single ORT call: the Xenova export inlines attention_mask /
-  /// position_ids derivation, and empirically does not perfectly mask pad tokens. Batched ORT
-  /// runs produce embeddings that depend on batch composition (a label's embedding shifts when
-  /// batched with a longer label). Per-text dispatch trades ~10× ORT calls for batch-invariant
-  /// semantics, which `classify_*` requires for correctness. See spec §7.4 / §9.2.
-  pub fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Embedding>> {
-    if texts.is_empty() {
-      return Ok(Vec::new());
-    }
-    // Per-text validation is performed by `embed`. We loop here so the empty-text error
-    // index reflects the batch position, not the single-clip None.
-    let mut out = Vec::with_capacity(texts.len());
-    for (i, text) in texts.iter().enumerate() {
-      if text.is_empty() {
-        return Err(Error::EmptyInput {
-          batch_index: Some(i),
-        });
-      }
-      out.push(self.embed(text)?);
-    }
-    Ok(out)
-  }
-
-  /// Run a dummy forward to amortize ORT operator specialization. See spec §11.4.
-  pub fn warmup(&mut self) -> Result<()> {
-    // 9 repetitions of "the quick brown fox jumps over the lazy dog " (trailing space).
-    // Backfilled from tests/fixtures/golden_params.json (warmup_text_repetitions = 9,
-    // warmup_text_token_count = 84). See spec §3.4 / §11.4.
-    const WARMUP_TEXT: &str = "the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog ";
-    let _ = self.embed(WARMUP_TEXT)?;
-    Ok(())
   }
 }

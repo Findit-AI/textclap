@@ -163,4 +163,40 @@ pub enum Error {
   /// ORT runtime error during inference (not load-time).
   #[error("ONNX runtime error: {0}")]
   Onnx(#[from] ort::Error),
+
+  /// Error from the MLX (`mlxrs`) inference backend — checkpoint load, mel
+  /// preprocessing, tokenization, or a tower forward pass. Compiled only on the
+  /// Apple-Silicon target, the only place the backend exists. The `mlxrs::Error`
+  /// is captured as its `Display` string so this crate's public `Error` does not
+  /// leak the `mlxrs` type into its API.
+  #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+  #[error("mlx backend error: {0}")]
+  Mlx(
+    /// Human-readable description of the MLX backend failure.
+    String,
+  ),
+
+  /// [`crate::AudioEncoder::embed_chunked`] (or [`crate::Clap::classify_chunked`])
+  /// was called on an MLX-backed encoder. The chunked path aggregates raw
+  /// (un-normalized) audio projections into a centroid, which the MLX backend
+  /// does not expose — its `embed_audio` returns the already-L2-normalized
+  /// embedding. Use [`crate::AudioEncoder::embed`] / [`crate::Clap::classify`] for
+  /// the single-clip path (both backends support it). Compiled only on the
+  /// Apple-Silicon target, the only place the MLX backend exists.
+  #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+  #[error(
+    "embed_chunked is not supported by the MLX backend; use embed / classify (the \
+     MLX backend exposes only the L2-normalized single-clip embedding, not the raw \
+     projections the chunk-centroid aggregation needs)"
+  )]
+  MlxUnsupportedChunked,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Error {
+  /// Convert an `mlxrs::Error` into [`Error::Mlx`], capturing its `Display` so
+  /// the `mlxrs` type does not leak into this crate's public `Error`.
+  pub(crate) fn from_mlx(source: mlxrs::Error) -> Self {
+    Error::Mlx(source.to_string())
+  }
 }

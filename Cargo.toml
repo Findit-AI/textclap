@@ -29,6 +29,26 @@ smol_str   = "0.3"
 serde      = { version = "1", features = ["derive"], optional = true }
 serde_with = { version = "3", optional = true }
 
+# ── MLX (mlxrs) inference backend — Apple Silicon only ──────────────────
+#
+# `mlxrs` binds the Metal-backed MLX C++ runtime through `mlx-c` FFI and only
+# builds on `aarch64-apple-darwin`, so it is declared under a target table — it
+# never enters the dependency graph on any other host. It is **non-optional**
+# there (no Cargo feature gates it): the crate picks the best backend per
+# platform automatically, with no user-facing knob. On macOS/arm64 the public
+# `from_dir` constructors auto-route to the MLX backend when an MLX checkpoint is
+# present and fall back to ONNX otherwise; on every other platform only the ONNX
+# path is compiled. The `clap` feature gives the CLAP-HTSAT-unfused dual-tower
+# model (RoBERTa text tower + HTSAT Swin audio tower + the shared Slaney mel
+# front-end).
+#
+# Build-cost note: because this is non-optional on macOS/arm64, EVERY macOS/arm64
+# build compiles `mlxrs`, which builds the MLX C++/Metal runtime from source on a
+# cold target directory. This is the deliberate cost of the "no opt-out,
+# best-backend-by-platform" directive; non-Apple-Silicon hosts never pay it.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+mlxrs = { git = "https://github.com/Findit-AI/mlxrs", branch = "main", default-features = false, features = ["clap"] }
+
 [dev-dependencies]
 criterion = "0.8"
 rubato    = "2"
@@ -38,6 +58,27 @@ hound     = "3"
 [features]
 default = []
 serde   = ["dep:serde", "smol_str/serde", "dep:serde_with"]
+# Widen which weight FORMATS the auto-selected MLX (`mlxrs`) backend accepts on
+# Apple Silicon. Off by default, the MLX path reads only `model.safetensors`
+# (and the crate builds everywhere exactly as before). With `npz`/`gguf` on, the
+# loader's format detector additionally probes a `*.npz`/`*.gguf`, and the
+# backend probe routes such a dir to MLX. Each enables the matching `mlxrs`
+# feature; `mlxrs` is a macOS-arm64-only target dependency, so on every other
+# target the `mlxrs/<fmt>` activation is a harmless no-op (the npz/gguf detection
+# code is itself `#[cfg(feature = ...)]`-gated, so it isn't compiled). These are
+# NOT a backend knob — MLX stays auto-selected by platform; they only widen the
+# accepted weight formats. (gguf is a weight load seam: its embedded metadata is
+# not mapped to a config — a `config.json` is still required alongside it.)
+npz     = ["mlxrs/npz"]
+gguf    = ["mlxrs/gguf"]
+
+# NOTE: there is intentionally no `mlx` feature. The MLX (`mlxrs`) Metal backend
+# is selected automatically by platform — see the `mlxrs` target dependency above
+# and the `from_dir` auto-routing in `src/clap.rs` / `src/audio.rs` /
+# `src/text.rs`. On macOS/arm64 it compiles unconditionally and the public
+# constructors route to it when an MLX checkpoint is present; elsewhere only the
+# ONNX path exists. Removing the user-facing knob is deliberate
+# (best-backend-by-platform, no opt-out).
 
 # ORT execution-provider passthroughs. Off by default; enabling a feature only
 # links the EP into ort-sys — downstream callers must still register the EP at
