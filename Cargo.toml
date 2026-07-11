@@ -31,7 +31,7 @@ serde_with = { version = "3", optional = true }
 
 [dev-dependencies]
 criterion = "0.8"
-rubato    = "2"
+rubato    = "4"
 npyz      = "0.9"
 hound     = "3"
 
